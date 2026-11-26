@@ -67,8 +67,10 @@ const EDIT_TRIGGER = new RegExp(config.editTriggerPhrase, "i");
 // Matches "connect linkedin" / "disconnect linkedin" anywhere in the message, case-insensitive.
 const CONNECT_TRIGGER = new RegExp(config.connectTriggerPhrase, "i");
 const DISCONNECT_TRIGGER = new RegExp(config.disconnectTriggerPhrase, "i");
-// Matches "my role" anywhere in the message, case-insensitive.
-const ROLE_TRIGGER = new RegExp(config.roleTriggerPhrase, "i");
+// Matches "my role" anywhere in the message, case-insensitive, plus the natural ways of asking to
+// change it ("change role", "switch my role", "update role", "set my role", "edit role").
+const CHANGE_ROLE_PHRASES = /\b(change|switch|update|set|edit)\s+(my\s+)?role\b/;
+const ROLE_TRIGGER = new RegExp(`${config.roleTriggerPhrase}|${CHANGE_ROLE_PHRASES.source}`, "i");
 // Strips a leading connector word left behind after the trigger phrase, e.g.
 // "create a post on Zoho IoT" -> topic "Zoho IoT" instead of "on Zoho IoT".
 const LEADING_CONNECTOR = /^(on|about|regarding|for)\s+/i;
@@ -100,6 +102,19 @@ function styleBlocks(pendingId: string, types: PostType[], role: RoleProfile | u
         action_id: `style_${t.id}`,
         value: pendingId,
       })),
+    },
+    {
+      // Changing the role here redraws this picker with the new role's post types.
+      type: "actions" as const,
+      block_id: "linkedin_style_role",
+      elements: [
+        {
+          type: "button" as const,
+          text: { type: "plain_text" as const, text: role ? "🎭 Change role" : "🎭 Set role" },
+          action_id: "change_role_from_style",
+          value: pendingId,
+        },
+      ],
     },
   ];
 }
@@ -443,6 +458,30 @@ interface RoleResume {
 interface RoleChoiceContext {
   resumeId?: string;
   responseUrl?: string;
+  // The post-type picker the role was changed from, redrawn with the new role's post types.
+  styleMessage?: StyleMessageRef;
+}
+
+interface StyleMessageRef {
+  pendingId: string;
+  channel: string;
+  ts: string;
+}
+
+// The picker's block id carries the resume id and the style message, because a select's own
+// value is the option picked. Slack channel ids and message ts never contain ":" or "|".
+function rolePickerBlockId(resumeId: string | undefined, styleMessage: StyleMessageRef | undefined): string {
+  const style = styleMessage ? `${styleMessage.pendingId}|${styleMessage.channel}|${styleMessage.ts}` : "";
+  return `role_picker:${resumeId ?? ""}:${style}`;
+}
+
+function parseRolePickerBlockId(blockId: string): Pick<RoleChoiceContext, "resumeId" | "styleMessage"> {
+  const [, resumeId, style] = blockId.split(":");
+  const [pendingId, channel, ts] = (style ?? "").split("|");
+  return {
+    resumeId: resumeId || undefined,
+    styleMessage: pendingId && channel && ts ? { pendingId, channel, ts } : undefined,
+  };
 }
 
 function draftHeader(requestedBy: string, role: RoleProfile | undefined): string {
@@ -451,15 +490,14 @@ function draftHeader(requestedBy: string, role: RoleProfile | undefined): string
     : `*Draft LinkedIn post for <@${requestedBy}>:*`;
 }
 
-function rolePickerBlocks(intro: string, current: RoleProfile | undefined, resumeId?: string) {
+function rolePickerBlocks(intro: string, current: RoleProfile | undefined, resumeId?: string, styleMessage?: StyleMessageRef) {
   const options = ROLES.map((r) => ({ text: { type: "plain_text" as const, text: r.label }, value: r.id }));
   const initial = current && !current.custom ? options.find((o) => o.value === current.id) : undefined;
   return [
     { type: "section" as const, text: { type: "mrkdwn" as const, text: intro } },
     {
       type: "actions" as const,
-      // The resume id rides on the block id, because a select's own value is the option picked.
-      block_id: `role_picker:${resumeId ?? ""}`,
+      block_id: rolePickerBlockId(resumeId, styleMessage),
       elements: [
         {
           type: "static_select" as const,
@@ -480,14 +518,22 @@ function rolePickerBlocks(intro: string, current: RoleProfile | undefined, resum
   ];
 }
 
-export async function sendRolePicker(client: any, channel: string, user: string, threadTs: string | undefined, intro: string, resumeId?: string): Promise<void> {
+export async function sendRolePicker(
+  client: any,
+  channel: string,
+  user: string,
+  threadTs: string | undefined,
+  intro: string,
+  resumeId?: string,
+  styleMessage?: StyleMessageRef
+): Promise<void> {
   const current = await getUserRole(user);
   await client.chat.postEphemeral({
     channel,
     user,
     ...(threadTs ? { thread_ts: threadTs } : {}),
     text: intro,
-    blocks: rolePickerBlocks(intro, current, resumeId),
+    blocks: rolePickerBlocks(intro, current, resumeId, styleMessage),
   });
 }
 
@@ -552,6 +598,24 @@ async function resumeAfterRole(client: any, user: string, resumeId: string | und
   await routeMessage(resume.msg, client);
 }
 
+// Redraws the post-type picker the role was changed from, so its buttons match the new role.
+// Left alone if the request has expired or already been drafted, or belongs to someone else.
+async function refreshStyleMessage(client: any, user: string, role: RoleProfile, ref: StyleMessageRef | undefined): Promise<void> {
+  if (!ref) return;
+  try {
+    const pending = await getPendingRequest(ref.pendingId);
+    if (!pending || pending.requestedBy !== user) return;
+    await client.chat.update({
+      channel: ref.channel,
+      ts: ref.ts,
+      text: stylePromptText(role),
+      blocks: styleBlocks(ref.pendingId, postTypesFor(role), role),
+    });
+  } catch (err) {
+    console.error("Couldn't refresh the post type picker after a role change:", err);
+  }
+}
+
 async function applyRoleChoice(client: any, user: string, roleId: RoleId, customTitle: string | undefined, ctx: RoleChoiceContext): Promise<void> {
   try {
     let role = await setUserRole(user, roleId, customTitle);
@@ -569,6 +633,7 @@ async function applyRoleChoice(client: any, user: string, roleId: RoleId, custom
       ctx.responseUrl,
       `✅ Role set to *${role.label}*. Your posts will take that angle and sound like it.\nYour post types: ${types}${note}\nSay "${config.roleTriggerPhrase}" to change your role any time.`
     );
+    await refreshStyleMessage(client, user, role, ctx.styleMessage);
     await resumeAfterRole(client, user, ctx.resumeId);
   } catch (err: any) {
     console.error("Saving role failed:", err);
@@ -607,7 +672,7 @@ app.action("select_role", async ({ ack, body, client }) => {
   const action = payload.actions[0];
   const roleId = action.selected_option?.value as string | undefined;
   const ctx: RoleChoiceContext = {
-    resumeId: (action.block_id as string).split(":")[1] || undefined,
+    ...parseRolePickerBlockId(action.block_id as string),
     responseUrl: payload.response_url,
   };
   const user = payload.user.id as string;
@@ -641,6 +706,34 @@ app.view("role_custom_modal", async ({ ack, body, view, client }) => {
     // Nothing to resume or update; the role itself still saves.
   }
   waitUntil(applyRoleChoice(client, body.user.id, "other", title, ctx));
+});
+
+// "Change role" on the post-type picker: opens the role picker for the person who asked for the
+// post, and redraws the post types once they choose.
+app.action("change_role_from_style", async ({ ack, body, client }) => {
+  await ack();
+  const payload = body as any;
+  const pendingId = payload.actions[0].value as string;
+  const channel = payload.channel.id as string;
+  const messageTs = payload.message.ts as string;
+  const actor = payload.user.id as string;
+
+  waitUntil(
+    (async () => {
+      const pending = await getPendingRequest(pendingId);
+      if (!pending) {
+        await client.chat.update({ channel, ts: messageTs, text: "This request expired — ask me to create a post again.", blocks: [] });
+        return;
+      }
+      if (!(await ensureOwner(client, channel, actor, pending.requestedBy, pending.threadTs))) return;
+
+      const current = await getUserRole(actor);
+      const intro = current
+        ? `You're posting as *${current.label}*. Pick another role and I'll update the post types for this post.`
+        : "Pick your role, and I'll update the post types for this post.";
+      await sendRolePicker(client, channel, actor, pending.threadTs, intro, undefined, { pendingId, channel, ts: messageTs });
+    })().catch((err) => console.error("Opening the role picker from the post type picker failed:", err))
+  );
 });
 
 app.action("skip_role", async ({ ack, body, client }) => {
