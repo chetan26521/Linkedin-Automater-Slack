@@ -100,11 +100,16 @@ export const config = {
   // 32 bytes, base64 — encrypts every stored LinkedIn access token at rest. Generate with
   // `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"`.
   tokenEncryptionKey: process.env.TOKEN_ENCRYPTION_KEY ?? "",
+  // Optional booking link (e.g. https://calendly.com/your-name/30min). When set, drafts get an
+  // "Add Calendly CTA" button that closes the post with a call to action and this link.
+  calendlyUrl: (process.env.CALENDLY_URL ?? "").trim(),
   triggerPhrase: process.env.TRIGGER_PHRASE ?? "create a post",
   calendarTriggerPhrase: process.env.CALENDAR_TRIGGER_PHRASE ?? "content calendar",
   editTriggerPhrase: process.env.EDIT_TRIGGER_PHRASE ?? "edit post",
   connectTriggerPhrase: process.env.CONNECT_TRIGGER_PHRASE ?? "connect linkedin",
   disconnectTriggerPhrase: process.env.DISCONNECT_TRIGGER_PHRASE ?? "disconnect linkedin",
+  // Shows your current role and lets you change it.
+  roleTriggerPhrase: process.env.ROLE_TRIGGER_PHRASE ?? "my role",
   // Content calendar scheduling (Upstash QStash) — optional; only needed once someone
   // actually approves a calendar. See assertQstashConfigured() in src/calendar.ts.
   qstashToken: process.env.QSTASH_TOKEN ?? "",

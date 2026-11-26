@@ -1,7 +1,8 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { config } from "../../src/config.js";
-import { app } from "../../src/slackApp.js";
+import { app, sendRolePicker } from "../../src/slackApp.js";
 import { completeConnection, consumeOAuthState } from "../../src/linkedinAccounts.js";
+import { getUserRole } from "../../src/roles.js";
 
 function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]!);
@@ -95,17 +96,35 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     const account = await completeConnection(slackUserId, code);
 
     try {
-      await app.client.chat.postEphemeral({
-        channel: config.slackChannelId,
-        user: slackUserId,
-        text: `✅ LinkedIn connected as *${account.name}*. You're all set. Say "${config.triggerPhrase} about ..." and the post will go to your profile.`,
-      });
+      const role = await getUserRole(slackUserId);
+      if (role) {
+        await app.client.chat.postEphemeral({
+          channel: config.slackChannelId,
+          user: slackUserId,
+          text: `✅ LinkedIn connected as *${account.name}*, posting as *${role.label}* (say "${config.roleTriggerPhrase}" to change it). Say "${config.triggerPhrase} about ..." and the post will go to your profile.`,
+        });
+      } else {
+        // New here (or never picked one): ask for their role straight away, since it shapes
+        // every post written for them.
+        await app.client.chat.postEphemeral({
+          channel: config.slackChannelId,
+          user: slackUserId,
+          text: `✅ LinkedIn connected as *${account.name}*.`,
+        });
+        await sendRolePicker(
+          app.client,
+          config.slackChannelId,
+          slackUserId,
+          undefined,
+          `*One more step: what's your role?* I'll write your posts from that angle and in that voice. After that, say "${config.triggerPhrase} about ..." to get started.`
+        );
+      }
     } catch (err) {
       // The connection itself succeeded — a missed Slack confirmation isn't worth failing over.
       console.error("Connected LinkedIn but couldn't confirm in Slack:", err);
     }
 
-    await page(res, 200, "LinkedIn connected", `You're connected as ${account.name}. Head back to Slack and say "${config.triggerPhrase} about ..." to get started.`, { autoReturn: true });
+    await page(res, 200, "LinkedIn connected", `You're connected as ${account.name}. Head back to Slack to finish setting up and start posting.`, { autoReturn: true });
   } catch (err: any) {
     console.error("LinkedIn connection failed:", err);
     await page(res, 500, "Something went wrong", `${err.message}. Say "${config.connectTriggerPhrase}" in Slack to try again.`);

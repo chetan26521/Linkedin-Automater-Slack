@@ -1,6 +1,7 @@
 import { config } from "./config.js";
 import { researchTopic, type ResearchResult } from "./research.js";
 import { HUMAN_WRITING_GUIDE } from "./writingGuide.js";
+import { roleGuidance, roleVoiceLine, resolvePostType, GENERIC_POST_TYPES, type RoleProfile } from "./roles.js";
 
 export interface GeneratedPost {
   postText: string;
@@ -11,26 +12,12 @@ export interface GeneratedPost {
   sources: { url: string; title: string }[];
 }
 
-export type ContentStyle = "thought-leadership" | "industry-insight" | "case-study" | "announcement";
-
-export const CONTENT_STYLES: { style: ContentStyle; label: string; instruction: string }[] = [
-  { style: "thought-leadership", label: "💡 Thought Leadership", instruction: "Write as a thought-leadership piece: share a clear point of view or original perspective on the topic, positioning the author as someone worth listening to in this space." },
-  { style: "industry-insight", label: "📊 Industry Insight", instruction: "Write as an industry insight or analysis: surface a notable trend, pattern, or data point in the space and explain what it actually means for people working in it." },
-  { style: "case-study", label: "🎯 Case Study", instruction: "Write as a case study or concrete example: walk through a specific real-world scenario, result, or lesson learned, grounded in specifics rather than generalities." },
-  { style: "announcement", label: "📢 Announcement", instruction: "Write as an announcement or update: clearly state what's new or changed and why it matters to the audience, without overselling it." },
-];
-
-export type RefinementStyle = "concise" | "formal" | "data-driven" | "different-angle";
-
-export const REFINEMENT_STYLES: { style: RefinementStyle; label: string; instruction: string }[] = [
-  { style: "concise", label: "📐 More Concise", instruction: "Make it noticeably shorter and more concise while keeping the core message." },
-  { style: "formal", label: "🎩 More Formal", instruction: "Make the tone more formal and polished — precise language, no slang or casual asides, reads like it was written by a senior professional." },
-  { style: "data-driven", label: "📊 More Data-Driven", instruction: "Strengthen the post with more concrete specifics — data points, examples, or evidence — rather than general claims." },
-  { style: "different-angle", label: "🔀 Different Angle", instruction: "Take a completely different angle or structure than the previous draft, while staying on the same topic." },
-];
+// A post type id: one of the role-specific types or the standard four (see roles.ts).
+export type ContentStyle = string;
 
 export interface Refinement {
-  style: RefinementStyle;
+  /** What to change, from the rewrite button that was pressed (see refinementsFor in roles.ts). */
+  instruction: string;
   previousText: string;
 }
 
@@ -443,14 +430,14 @@ async function generateGroundedPost(prompt: string): Promise<GeneratedPost> {
 // through generation — a focused rewrite that only has to check a finished, shorter text against
 // the checklist holds it far more consistently. Not run through the search-enabled call: it isn't
 // researching anything new, just rephrasing what's already there.
-async function humanizePost(draftText: string): Promise<string> {
+async function humanizePost(draftText: string, role?: RoleProfile): Promise<string> {
   const prompt = `Edit the LinkedIn post below so it is simple, clear, and easy to read, and sounds like a real
 person explaining something to a colleague, not an AI or an analyst report. A busy reader should get
 the point in one quick read on their phone. Split long sentences, break up dense paragraphs, swap
 jargon for plain words, and cut any detail the main point doesn't need. Keep the same core message
 and the key facts. This is an edit, not a chance to say something new: do not add facts,
 statistics, or personal experiences that aren't in the original.
-
+${role ? `\n${roleVoiceLine(role)} Simplify the wording without flattening that voice.\n` : ""}
 Original draft:
 """
 ${draftText}
@@ -491,8 +478,8 @@ const MAX_TELL_FIX_PASSES = 2;
  * Every finished post goes through this: the humanize rewrite, a deterministic scrub of the
  * mechanical tells, then up to MAX_TELL_FIX_PASSES targeted fixes for anything still detectable.
  */
-async function finalizePost(draftText: string): Promise<string> {
-  let text = scrubAiTells(await humanizePost(draftText));
+async function finalizePost(draftText: string, role?: RoleProfile): Promise<string> {
+  let text = scrubAiTells(await humanizePost(draftText, role));
 
   for (let pass = 0; pass < MAX_TELL_FIX_PASSES; pass++) {
     const issues = findAiTells(text);
@@ -516,11 +503,22 @@ async function tryResearch(topic: string, threadContext?: string): Promise<Resea
   }
 }
 
-// skipHumanize exists only for scripts/check-ai-detection.ts, to measure what the humanize
-// pass actually buys — not used anywhere in the Slack app flow.
-export async function generatePostText(topic: string, contentStyle: ContentStyle, threadContext?: string, refinement?: Refinement, skipHumanize = false): Promise<GeneratedPost> {
-  const styleInstruction = CONTENT_STYLES.find((s) => s.style === contentStyle)?.instruction;
-  const refinementInstruction = refinement && REFINEMENT_STYLES.find((r) => r.style === refinement.style)?.instruction;
+export interface GeneratePostOptions {
+  threadContext?: string;
+  refinement?: Refinement;
+  /** The author's role (see roles.ts): shapes the post's angle and voice. */
+  role?: RoleProfile;
+  // Exists only for scripts/check-ai-detection.ts, to measure what the humanize pass actually
+  // buys — not used anywhere in the Slack app flow.
+  skipHumanize?: boolean;
+}
+
+export async function generatePostText(topic: string, contentStyle: ContentStyle, options: GeneratePostOptions = {}): Promise<GeneratedPost> {
+  const { threadContext, refinement, role, skipHumanize = false } = options;
+  // An id that no longer exists (a role list was edited) falls back to the first standard type
+  // rather than failing a scheduled post.
+  const styleInstruction = (resolvePostType(contentStyle, role) ?? GENERIC_POST_TYPES[0]).instruction;
+  const refinementInstruction = refinement?.instruction;
 
   const research = await tryResearch(topic, threadContext);
 
@@ -549,7 +547,7 @@ recognized voices in the space). Search again if the first result isn't useful, 
 would benefit from more than one angle. Only skip searching entirely if no search tool is
 available to you.`;
 
-  const prompt = `You are ghostwriting a LinkedIn post for a professional building their personal brand.
+  const prompt = `You are ghostwriting a LinkedIn post for ${role ? role.person : "a professional"} building their personal brand.
 Today's date is ${new Date().toISOString().slice(0, 10)}.
 
 Request from Slack:
@@ -559,7 +557,7 @@ ${threadContext ? `\nAdditional context from the Slack thread (if it includes th
 Content style: ${styleInstruction}
 
 ${HUMAN_WRITING_GUIDE}
-
+${role ? `\n${roleGuidance(role)}\n` : ""}
 ${researchSection}
 
 ${POST_FORMAT_RULES}
@@ -571,7 +569,73 @@ ${
 
   const draft = research ? { postText: await generateFromPrompt(prompt), sources: research.sources } : await generateGroundedPost(prompt);
   if (skipHumanize) return draft;
-  return { postText: await finalizePost(draft.postText), sources: draft.sources };
+  return { postText: await finalizePost(draft.postText, role), sources: draft.sources };
+}
+
+// ---- Calendly call to action ----
+//
+// Added after finalizePost rather than inside the main prompt, because POST_FORMAT_RULES bans
+// links (they cut feed reach) and the humanize pass would otherwise rewrite or drop the CTA.
+// The link itself is appended in code, so the model can never mangle or invent the URL.
+
+const HASHTAG_LINE = /\n\s*((?:#\S+\s*)+)$/;
+
+/** Splits off the CTA paragraph (the one holding the Calendly link) and any trailing hashtags. */
+export function splitCallToAction(text: string): { body: string; cta?: string; hashtags?: string } {
+  let body = text.trim();
+  let hashtags: string | undefined;
+  const tagMatch = body.match(HASHTAG_LINE);
+  if (tagMatch) {
+    hashtags = tagMatch[1].trim();
+    body = body.slice(0, tagMatch.index).trim();
+  }
+  if (!config.calendlyUrl) return { body, hashtags };
+
+  const paragraphs = body.split(/\n\s*\n/);
+  const idx = paragraphs.findIndex((p) => p.includes(config.calendlyUrl));
+  if (idx === -1) return { body, hashtags };
+  const cta = paragraphs[idx].trim();
+  paragraphs.splice(idx, 1);
+  return { body: paragraphs.join("\n\n").trim(), cta, hashtags };
+}
+
+export function joinCallToAction(parts: { body: string; cta?: string; hashtags?: string }): string {
+  return [parts.body, parts.cta, parts.hashtags].filter(Boolean).join("\n\n");
+}
+
+/**
+ * Closes a finished post with a short call to action and the configured Calendly link.
+ * Any existing CTA is replaced, so calling this twice never stacks two of them.
+ */
+export async function addCallToAction(postText: string, role?: RoleProfile): Promise<string> {
+  if (!config.calendlyUrl) throw new Error("CALENDLY_URL isn't set, so there's no booking link to add.");
+  const { body, hashtags } = splitCallToAction(postText);
+
+  const prompt = `Write the closing call to action for the LinkedIn post below. It invites readers who
+have this problem to book a short call with the author.
+
+Post:
+"""
+${body}
+"""
+
+Rules:
+- One or two short sentences, under 35 words in total, written in the author's first-person voice.
+- Tie it to the specific problem or point of this post, so it reads as a natural next step, not a
+  generic sales pitch. Say who it's for and what they'd get from the call.
+- Calm and direct. No hype, no urgency tricks, no "DM me", no emoji, no exclamation marks.${role ? `\n- ${roleVoiceLine(role)} Offer the call in a way that fits this role.` : ""}
+- Do not include the link, any URL, or words like "link below". The link is added on the next line for you.
+${AI_TELL_RULES}
+
+${OUTPUT_FORMAT_RULES}`;
+
+  let cta = scrubAiTells(await generateFromPrompt(prompt));
+  const issues = findAiTells(cta).filter((i) => !i.includes("paragraph"));
+  if (issues.length) cta = scrubAiTells(await fixRemainingTells(cta, issues));
+  // Belt and braces: drop any URL the model slipped in despite being told not to.
+  cta = cta.replace(/https?:\/\/\S+/g, "").replace(/\s+/g, " ").trim();
+
+  return joinCallToAction({ body, cta: `${cta}\n${config.calendlyUrl}`, hashtags });
 }
 
 /**
@@ -579,12 +643,17 @@ ${
  * (the "edit post" flow) — distinct from generatePostText's refinement path, which revises
  * an unpublished draft against one of the fixed RefinementStyle options.
  */
-export async function revisePublishedPost(previousText: string, instruction: string): Promise<GeneratedPost> {
+export async function revisePublishedPost(previousText: string, instruction: string, role?: RoleProfile): Promise<GeneratedPost> {
+  // The Calendly CTA is held aside and re-attached untouched, since the post rules ban links and
+  // the rewrite would otherwise quietly drop it.
+  const { body, cta, hashtags } = splitCallToAction(previousText);
+  const textToRevise = cta ? joinCallToAction({ body, hashtags }) : previousText;
+
   const prompt = `You are revising a LinkedIn post that has ALREADY BEEN PUBLISHED, based on specific feedback from its author.
 
 Current published post:
 """
-${previousText}
+${textToRevise}
 """
 
 Requested change: ${instruction}
@@ -593,9 +662,12 @@ Rewrite the post to address this feedback. Keep it recognizably the same post (s
 and message) unless the feedback explicitly asks for a different angle.
 
 ${HUMAN_WRITING_GUIDE}
-
+${role ? `\n${roleGuidance(role)}\n` : ""}
 ${POST_FORMAT_RULES}`;
 
   const draft = await generateGroundedPost(prompt);
-  return { postText: await finalizePost(draft.postText), sources: draft.sources };
+  const revised = await finalizePost(draft.postText, role);
+  if (!cta) return { postText: revised, sources: draft.sources };
+  const parts = splitCallToAction(revised);
+  return { postText: joinCallToAction({ ...parts, cta }), sources: draft.sources };
 }

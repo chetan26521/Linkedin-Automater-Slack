@@ -133,7 +133,7 @@ async function main() {
   }
 
   if (compare) {
-    const raw = await generatePostText(topic, style, undefined, undefined, true);
+    const raw = await generatePostText(topic, style, { skipHumanize: true });
     await scoreText("Before humanize pass", raw.postText);
   }
 

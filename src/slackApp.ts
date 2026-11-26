@@ -2,11 +2,30 @@ import Bolt from "@slack/bolt";
 import { randomUUID } from "node:crypto";
 import { waitUntil } from "@vercel/functions";
 import { config } from "./config.js";
-import { generatePostText, revisePublishedPost, CONTENT_STYLES, REFINEMENT_STYLES, type ContentStyle, type RefinementStyle } from "./postWriter.js";
+import { addCallToAction, joinCallToAction, splitCallToAction, generatePostText, revisePublishedPost, type ContentStyle } from "./postWriter.js";
 import { generateContentPillars, scheduledDatesInWindow, scheduleCalendarEntries, CALENDAR_DURATIONS } from "./calendar.js";
 import { publishPost, updatePost, uploadImage } from "./linkedin.js";
 import { createConnectUrl, disconnectLinkedInAccount, getLinkedInAccount, isExpiringSoon, type LinkedInAccount } from "./linkedinAccounts.js";
 import { generatePostImage, type PostImage } from "./imageGen.js";
+import {
+  ROLES,
+  MAX_CUSTOM_TITLE_CHARS,
+  findRole,
+  getUserRole,
+  setUserRole,
+  markRoleSkipped,
+  shouldAskForRole,
+  generateCustomRoleContent,
+  postTypesFor,
+  refinementsFor,
+  resolvePostType,
+  resolveRefinement,
+  type PostType,
+  type RefinementOption,
+  type RoleId,
+  type RoleProfile,
+} from "./roles.js";
+import { redis } from "./store.js";
 import {
   saveDraft,
   getDraft,
@@ -48,6 +67,8 @@ const EDIT_TRIGGER = new RegExp(config.editTriggerPhrase, "i");
 // Matches "connect linkedin" / "disconnect linkedin" anywhere in the message, case-insensitive.
 const CONNECT_TRIGGER = new RegExp(config.connectTriggerPhrase, "i");
 const DISCONNECT_TRIGGER = new RegExp(config.disconnectTriggerPhrase, "i");
+// Matches "my role" anywhere in the message, case-insensitive.
+const ROLE_TRIGGER = new RegExp(config.roleTriggerPhrase, "i");
 // Strips a leading connector word left behind after the trigger phrase, e.g.
 // "create a post on Zoho IoT" -> topic "Zoho IoT" instead of "on Zoho IoT".
 const LEADING_CONNECTOR = /^(on|about|regarding|for)\s+/i;
@@ -62,20 +83,29 @@ const WEEKDAYS = [
   { label: "Sunday", value: "0" },
 ];
 
-function styleBlocks(pendingId: string) {
+// The post types depend on the requester's role (see postTypesFor in roles.ts).
+function stylePromptText(role: RoleProfile | undefined): string {
+  return role ? `What kind of post should this be? _(options for ${role.label})_` : "How should this post be written?";
+}
+
+function styleBlocks(pendingId: string, types: PostType[], role: RoleProfile | undefined) {
   return [
-    { type: "section" as const, text: { type: "mrkdwn" as const, text: "How should this post be written?" } },
+    { type: "section" as const, text: { type: "mrkdwn" as const, text: stylePromptText(role) } },
     {
       type: "actions" as const,
       block_id: "linkedin_style",
-      elements: CONTENT_STYLES.map((s) => ({
+      elements: types.map((t) => ({
         type: "button" as const,
-        text: { type: "plain_text" as const, text: s.label },
-        action_id: `style_${s.style}`,
+        text: { type: "plain_text" as const, text: t.label },
+        action_id: `style_${t.id}`,
         value: pendingId,
       })),
     },
   ];
+}
+
+function postTypeLabel(id: string, role: RoleProfile | undefined): string {
+  return resolvePostType(id, role)?.label ?? id;
 }
 
 // Kept next to confirmBlocks so the rendered section text and the `text` notification
@@ -89,7 +119,7 @@ function confirmPromptText(hasImage: boolean, imageError?: string): string {
   return "Post the above to LinkedIn?";
 }
 
-function confirmBlocks(draftId: string, hasImage: boolean, imageError?: string) {
+function confirmBlocks(draftId: string, hasImage: boolean, imageError?: string, hasCta = false) {
   return [
     { type: "section" as const, text: { type: "mrkdwn" as const, text: confirmPromptText(hasImage, imageError) } },
     {
@@ -105,23 +135,27 @@ function confirmBlocks(draftId: string, hasImage: boolean, imageError?: string) 
         ...(hasImage
           ? [{ type: "button" as const, text: { type: "plain_text" as const, text: "📄 Text Only" }, action_id: "approve_post_text_only", value: draftId }]
           : []),
+        ...(config.calendlyUrl && !hasCta
+          ? [{ type: "button" as const, text: { type: "plain_text" as const, text: "📅 Add Calendly CTA" }, action_id: "add_cta", value: draftId }]
+          : []),
         { type: "button" as const, text: { type: "plain_text" as const, text: "❌ Reject" }, style: "danger" as const, action_id: "reject_post", value: draftId },
       ],
     },
   ];
 }
 
-function regenerateBlocks(draftId: string) {
+function regenerateBlocks(draftId: string, options: RefinementOption[]) {
   return [
     { type: "section" as const, text: { type: "mrkdwn" as const, text: "What would you like to change?" } },
     {
       type: "actions" as const,
       block_id: "linkedin_regenerate",
       elements: [
-        ...REFINEMENT_STYLES.map((r) => ({
+        ...options.map((o) => ({
           type: "button" as const,
-          text: { type: "plain_text" as const, text: r.label },
-          action_id: `regenerate_${r.style}`,
+          text: { type: "plain_text" as const, text: o.label },
+          // "refine_", not "regenerate_": regenerate_image and regenerate_calendar already exist.
+          action_id: `refine_${o.id}`,
           value: draftId,
         })),
         { type: "button" as const, text: { type: "plain_text" as const, text: "🗑️ Dismiss" }, style: "danger" as const, action_id: "dismiss_draft", value: draftId },
@@ -134,7 +168,7 @@ function regenerateBlocks(draftId: string) {
 // multi-select menus and timepickers are only valid as a `section` block's single
 // `accessory`, so each field gets its own section here; the submit button is the only
 // thing that actually goes in an `actions` block.
-function calendarFormBlocks(pendingId: string) {
+function calendarFormBlocks(pendingId: string, types: PostType[]) {
   return [
     {
       type: "section" as const,
@@ -144,7 +178,7 @@ function calendarFormBlocks(pendingId: string) {
         type: "static_select" as const,
         action_id: "calendar_style_select",
         placeholder: { type: "plain_text" as const, text: "Choose a style" },
-        options: CONTENT_STYLES.map((s) => ({ text: { type: "plain_text" as const, text: s.label }, value: s.style })),
+        options: types.map((t) => ({ text: { type: "plain_text" as const, text: t.label }, value: t.id })),
       },
     },
     {
@@ -225,8 +259,8 @@ function formatScheduledDate(epochSeconds: number, tzOffsetSeconds: number): str
   return `${days[local.getUTCDay()]}, ${MONTHS_SHORT[local.getUTCMonth()]} ${local.getUTCDate()} at ${hours12}:${minutes} ${ampm}`;
 }
 
-function calendarSummaryText(topic: string, contentStyle: ContentStyle, durationDays: number, pillars: CalendarPillar[], tzOffsetSeconds: number): string {
-  const styleLabel = CONTENT_STYLES.find((s) => s.style === contentStyle)?.label ?? contentStyle;
+function calendarSummaryText(topic: string, contentStyle: ContentStyle, durationDays: number, pillars: CalendarPillar[], tzOffsetSeconds: number, role?: RoleProfile): string {
+  const styleLabel = postTypeLabel(contentStyle, role);
   const durationLabel = CALENDAR_DURATIONS.find((d) => d.days === durationDays)?.label ?? `${durationDays}-day`;
   const lines = pillars.map((p, i) => `${i + 1}. *${formatScheduledDate(p.scheduledAt, tzOffsetSeconds)}* — ${p.pillar}`);
   return `*Content calendar: ${topic}* (${styleLabel}, ${durationLabel})\n\n${lines.join("\n")}\n\nApprove to schedule these ${pillars.length} posts — each will be generated and sent here for confirmation on its date.`;
@@ -386,6 +420,244 @@ app.action("connect_linkedin_link", async ({ ack }) => {
   await ack();
 });
 
+// ---- Roles ----
+//
+// Each person picks the role they post as (see src/roles.ts), which shapes the angle and voice
+// of everything written for them. New users are asked right after connecting LinkedIn; anyone
+// already connected is asked once, the next time they start a flow, and their request carries on
+// as soon as they pick (or skip). "my role" shows and changes it any time. All of it is
+// ephemeral, so only that person sees it.
+
+const ROLE_RESUME_TTL_SECONDS = 30 * 60;
+const roleResumeKey = (id: string) => `role-resume:${id}`;
+
+// The message that was interrupted by the one-time role question, replayed through routeMessage
+// once they answer, so they don't have to type it again.
+interface RoleResume {
+  user: string;
+  msg: { text: string; channel: string; user: string; ts: string; thread_ts?: string };
+}
+
+// Where to report back after a role is chosen in the "type your own" modal, which has no
+// message of its own to update.
+interface RoleChoiceContext {
+  resumeId?: string;
+  responseUrl?: string;
+}
+
+function draftHeader(requestedBy: string, role: RoleProfile | undefined): string {
+  return role
+    ? `*Draft LinkedIn post for <@${requestedBy}>* · _written as ${role.label}_`
+    : `*Draft LinkedIn post for <@${requestedBy}>:*`;
+}
+
+function rolePickerBlocks(intro: string, current: RoleProfile | undefined, resumeId?: string) {
+  const options = ROLES.map((r) => ({ text: { type: "plain_text" as const, text: r.label }, value: r.id }));
+  const initial = current && !current.custom ? options.find((o) => o.value === current.id) : undefined;
+  return [
+    { type: "section" as const, text: { type: "mrkdwn" as const, text: intro } },
+    {
+      type: "actions" as const,
+      // The resume id rides on the block id, because a select's own value is the option picked.
+      block_id: `role_picker:${resumeId ?? ""}`,
+      elements: [
+        {
+          type: "static_select" as const,
+          action_id: "select_role",
+          placeholder: { type: "plain_text" as const, text: "Choose your role" },
+          options,
+          ...(initial ? { initial_option: initial } : {}),
+        },
+        ...(resumeId
+          ? [{ type: "button" as const, text: { type: "plain_text" as const, text: "Skip for now" }, action_id: "skip_role", value: resumeId }]
+          : []),
+      ],
+    },
+    {
+      type: "context" as const,
+      elements: [{ type: "mrkdwn" as const, text: `Your role shapes the angle and voice of every post I write for you. Say "${config.roleTriggerPhrase}" any time to change it.` }],
+    },
+  ];
+}
+
+export async function sendRolePicker(client: any, channel: string, user: string, threadTs: string | undefined, intro: string, resumeId?: string): Promise<void> {
+  const current = await getUserRole(user);
+  await client.chat.postEphemeral({
+    channel,
+    user,
+    ...(threadTs ? { thread_ts: threadTs } : {}),
+    text: intro,
+    blocks: rolePickerBlocks(intro, current, resumeId),
+  });
+}
+
+/**
+ * Asks someone who has never picked a role (and never skipped) to choose one before their first
+ * post, parking their message so it runs as soon as they answer. Returns false when it asked.
+ */
+async function ensureRoleChosen(msg: any, client: any): Promise<boolean> {
+  if (!(await shouldAskForRole(msg.user))) return true;
+
+  const resumeId = randomUUID();
+  const resume: RoleResume = {
+    user: msg.user,
+    msg: { text: msg.text, channel: msg.channel, user: msg.user, ts: msg.ts, ...(msg.thread_ts ? { thread_ts: msg.thread_ts } : {}) },
+  };
+  await redis.set(roleResumeKey(resumeId), resume, { ex: ROLE_RESUME_TTL_SECONDS });
+
+  await sendRolePicker(
+    client,
+    msg.channel,
+    msg.user,
+    msg.thread_ts,
+    "Quick one before I start: *what's your role?* I'll use it to pick the angle and match the voice of your posts. Your request carries on as soon as you choose.",
+    resumeId
+  );
+  return false;
+}
+
+async function handleRoleCommand(msg: any, client: any) {
+  try {
+    const current = await getUserRole(msg.user);
+    const intro = current
+      ? `You're posting as *${current.label}*. Pick another role to change it.`
+      : "Pick your role, and I'll write your posts from that angle and in that voice.";
+    await sendRolePicker(client, msg.channel, msg.user, msg.thread_ts, intro);
+  } catch (err: any) {
+    console.error(err);
+    await client.chat.postEphemeral({ channel: msg.channel, user: msg.user, thread_ts: msg.thread_ts, text: `Something went wrong: ${err.message}` });
+  }
+}
+
+// Swaps the ephemeral role picker for a confirmation. Ephemeral messages can only be changed
+// through the response_url Slack sends with the click.
+async function replaceEphemeral(responseUrl: string | undefined, text: string): Promise<void> {
+  if (!responseUrl) return;
+  try {
+    await fetch(responseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ replace_original: true, text }),
+    });
+  } catch (err) {
+    console.error("Couldn't update the role picker:", err);
+  }
+}
+
+// Replays the message the role question interrupted, if it's still waiting and belongs to them.
+async function resumeAfterRole(client: any, user: string, resumeId: string | undefined): Promise<void> {
+  if (!resumeId) return;
+  const resume = await redis.getdel<RoleResume>(roleResumeKey(resumeId));
+  if (!resume || resume.user !== user) return;
+  await routeMessage(resume.msg, client);
+}
+
+async function applyRoleChoice(client: any, user: string, roleId: RoleId, customTitle: string | undefined, ctx: RoleChoiceContext): Promise<void> {
+  try {
+    let role = await setUserRole(user, roleId, customTitle);
+    let note = "";
+    if (role.custom) {
+      await replaceEphemeral(ctx.responseUrl, `Setting you up as *${role.label}* and writing post types for that role… :writing_hand:`);
+      if (await generateCustomRoleContent(user)) {
+        role = (await getUserRole(user)) ?? role;
+      } else {
+        note = `\n_Couldn't tailor post types to this title just now, so you'll get the standard ones. Say "${config.roleTriggerPhrase}" and pick Other again to retry._`;
+      }
+    }
+    const types = postTypesFor(role).map((t) => t.label).join(" · ");
+    await replaceEphemeral(
+      ctx.responseUrl,
+      `✅ Role set to *${role.label}*. Your posts will take that angle and sound like it.\nYour post types: ${types}${note}\nSay "${config.roleTriggerPhrase}" to change your role any time.`
+    );
+    await resumeAfterRole(client, user, ctx.resumeId);
+  } catch (err: any) {
+    console.error("Saving role failed:", err);
+    await replaceEphemeral(ctx.responseUrl, `Couldn't save your role: ${err.message}. Say "${config.roleTriggerPhrase}" to try again.`);
+  }
+}
+
+function customRoleModal(ctx: RoleChoiceContext) {
+  return {
+    type: "modal" as const,
+    callback_id: "role_custom_modal",
+    private_metadata: JSON.stringify(ctx),
+    title: { type: "plain_text" as const, text: "Your role" },
+    submit: { type: "plain_text" as const, text: "Save" },
+    close: { type: "plain_text" as const, text: "Cancel" },
+    blocks: [
+      {
+        type: "input" as const,
+        block_id: "role_title_block",
+        label: { type: "plain_text" as const, text: "What's your job title?" },
+        hint: { type: "plain_text" as const, text: "Used to pick the angle and voice of your posts." },
+        element: {
+          type: "plain_text_input" as const,
+          action_id: "role_title_input",
+          max_length: MAX_CUSTOM_TITLE_CHARS,
+          placeholder: { type: "plain_text" as const, text: "e.g. Zoho CRM Consultant, Data Analyst, CFO" },
+        },
+      },
+    ],
+  };
+}
+
+app.action("select_role", async ({ ack, body, client }) => {
+  await ack();
+  const payload = body as any;
+  const action = payload.actions[0];
+  const roleId = action.selected_option?.value as string | undefined;
+  const ctx: RoleChoiceContext = {
+    resumeId: (action.block_id as string).split(":")[1] || undefined,
+    responseUrl: payload.response_url,
+  };
+  const user = payload.user.id as string;
+  if (!roleId || !findRole(roleId)) return;
+
+  if (roleId === "other") {
+    // trigger_id is only valid for 3 seconds, so the modal opens straight away.
+    waitUntil(
+      client.views.open({ trigger_id: payload.trigger_id, view: customRoleModal(ctx) }).catch((err: any) => {
+        console.error("Couldn't open the custom role modal:", err);
+      })
+    );
+    return;
+  }
+
+  waitUntil(applyRoleChoice(client, user, roleId as RoleId, undefined, ctx));
+});
+
+app.view("role_custom_modal", async ({ ack, body, view, client }) => {
+  const title = (view.state.values.role_title_block?.role_title_input?.value ?? "").trim();
+  if (!title) {
+    await ack({ response_action: "errors", errors: { role_title_block: "Type your job title." } });
+    return;
+  }
+  await ack();
+
+  let ctx: RoleChoiceContext = {};
+  try {
+    ctx = JSON.parse(view.private_metadata || "{}");
+  } catch {
+    // Nothing to resume or update; the role itself still saves.
+  }
+  waitUntil(applyRoleChoice(client, body.user.id, "other", title, ctx));
+});
+
+app.action("skip_role", async ({ ack, body, client }) => {
+  await ack();
+  const payload = body as any;
+  const user = payload.user.id as string;
+  const resumeId = payload.actions[0].value as string;
+
+  waitUntil(
+    (async () => {
+      await markRoleSkipped(user);
+      await replaceEphemeral(payload.response_url, `Skipped. I'll write without a role for now. Say "${config.roleTriggerPhrase}" any time to set one.`);
+      await resumeAfterRole(client, user, resumeId);
+    })().catch((err) => console.error("Skipping role failed:", err))
+  );
+});
+
 // Bolt sends the required HTTP 200 for events as soon as the payload is verified,
 // before this listener runs — so everything below is already "after the response"
 // and must be wrapped in waitUntil() to survive on a serverless function. Same
@@ -438,6 +710,13 @@ async function routeMessage(msg: any, client: any) {
     }
   }
 
+  // After the pending-answer checks, so a reply like "my role in this was..." still answers
+  // the question it was meant for, and never when it's really "create a post about my role...".
+  if (ROLE_TRIGGER.test(msg.text) && !TRIGGER.test(msg.text)) {
+    await handleRoleCommand(msg, client);
+    return;
+  }
+
   if (TRIGGER.test(msg.text)) {
     await handleTrigger(msg, client);
   }
@@ -448,6 +727,7 @@ async function handleCalendarTrigger(msg: any, client: any) {
 
   try {
     if (!(await requireLinkedInAccount(client, msg.channel, msg.user, msg.thread_ts))) return;
+    if (!(await ensureRoleChosen(msg, client))) return;
 
     await saveAwaitingCalendarTopic({
       channel: msg.channel,
@@ -479,11 +759,12 @@ async function handleCalendarTopicProvided(awaiting: AwaitingCalendarTopic, topi
       createdAt: Date.now(),
     });
 
+    const role = await getUserRole(awaiting.requestedBy);
     await client.chat.postMessage({
       channel: awaiting.channel,
       thread_ts: awaiting.threadTs,
       text: "Pick a content style, which days to post, and what time — then generate the calendar.",
-      blocks: calendarFormBlocks(pendingId),
+      blocks: calendarFormBlocks(pendingId, postTypesFor(role)),
     });
   } catch (err: any) {
     console.error(err);
@@ -535,7 +816,8 @@ async function handleGenerateCalendar(pendingId: string, values: any, channel: s
     const userInfo = await client.users.info({ user: pending.requestedBy });
     const tzOffsetSeconds: number = userInfo.user?.tz_offset ?? 0;
 
-    const pillars = await buildCalendarPillars(pending.topic, contentStyle, weekdays, durationDays, timeHHMM, tzOffsetSeconds);
+    const role = await getUserRole(pending.requestedBy);
+    const pillars = await buildCalendarPillars(pending.topic, contentStyle, weekdays, durationDays, timeHHMM, tzOffsetSeconds, role);
 
     const reviewId = randomUUID();
     await saveCalendarReview({
@@ -557,8 +839,8 @@ async function handleGenerateCalendar(pendingId: string, values: any, channel: s
     await client.chat.update({
       channel,
       ts: messageTs,
-      text: calendarSummaryText(pending.topic, contentStyle, durationDays, pillars, tzOffsetSeconds),
-      blocks: calendarReviewBlocks(reviewId, calendarGridText(pillars, tzOffsetSeconds), calendarSummaryText(pending.topic, contentStyle, durationDays, pillars, tzOffsetSeconds)),
+      text: calendarSummaryText(pending.topic, contentStyle, durationDays, pillars, tzOffsetSeconds, role),
+      blocks: calendarReviewBlocks(reviewId, calendarGridText(pillars, tzOffsetSeconds), calendarSummaryText(pending.topic, contentStyle, durationDays, pillars, tzOffsetSeconds, role)),
     });
   } catch (err: any) {
     console.error(err);
@@ -575,10 +857,11 @@ async function buildCalendarPillars(
   weekdays: number[],
   durationDays: number,
   timeHHMM: string,
-  tzOffsetSeconds: number
+  tzOffsetSeconds: number,
+  role?: RoleProfile
 ): Promise<CalendarPillar[]> {
   const dates = scheduledDatesInWindow(weekdays, durationDays, timeHHMM, tzOffsetSeconds);
-  const rawPillars = await generateContentPillars(topic, contentStyle, dates.length);
+  const rawPillars = await generateContentPillars(topic, contentStyle, dates.length, role);
   // Defensive: models don't always return the exact count asked for — pair up only what
   // both arrays actually have rather than crashing on an index past either end.
   const count = Math.min(rawPillars.length, dates.length);
@@ -653,15 +936,16 @@ async function handleRegenerateCalendar(reviewId: string, channel: string, messa
   await client.chat.update({ channel, ts: messageTs, text: "Regenerating the calendar… :writing_hand:", blocks: [] });
 
   try {
-    const pillars = await buildCalendarPillars(review.topic, review.contentStyle, review.weekdays, review.durationDays, review.timeHHMM, review.tzOffsetSeconds);
+    const role = await getUserRole(review.requestedBy);
+    const pillars = await buildCalendarPillars(review.topic, review.contentStyle, review.weekdays, review.durationDays, review.timeHHMM, review.tzOffsetSeconds, role);
 
     await saveCalendarReview({ ...review, pillars });
 
     await client.chat.update({
       channel,
       ts: messageTs,
-      text: calendarSummaryText(review.topic, review.contentStyle, review.durationDays, pillars, review.tzOffsetSeconds),
-      blocks: calendarReviewBlocks(reviewId, calendarGridText(pillars, review.tzOffsetSeconds), calendarSummaryText(review.topic, review.contentStyle, review.durationDays, pillars, review.tzOffsetSeconds)),
+      text: calendarSummaryText(review.topic, review.contentStyle, review.durationDays, pillars, review.tzOffsetSeconds, role),
+      blocks: calendarReviewBlocks(reviewId, calendarGridText(pillars, review.tzOffsetSeconds), calendarSummaryText(review.topic, review.contentStyle, review.durationDays, pillars, review.tzOffsetSeconds, role)),
     });
   } catch (err: any) {
     console.error(err);
@@ -748,6 +1032,7 @@ async function handleEditTrigger(msg: any, client: any) {
 
   try {
     if (!(await requireLinkedInAccount(client, msg.channel, msg.user, msg.thread_ts))) return;
+    if (!(await ensureRoleChosen(msg, client))) return;
 
     const posts = await listPublishedPosts(msg.user, EDIT_POST_PICKER_LIMIT);
     if (posts.length === 0) {
@@ -803,7 +1088,8 @@ async function handlePostEditFeedbackProvided(awaiting: AwaitingPostEditFeedback
   try {
     await client.chat.postMessage({ channel: awaiting.channel, thread_ts: awaiting.threadTs, text: "Revising… :writing_hand:" });
 
-    const { postText, sources } = await revisePublishedPost(awaiting.previousText, instruction);
+    const role = await getUserRole(awaiting.requestedBy);
+    const { postText, sources } = await revisePublishedPost(awaiting.previousText, instruction, role);
 
     const reviewId = randomUUID();
     await savePostEditReview({
@@ -926,6 +1212,7 @@ async function handleTrigger(msg: any, client: any) {
 
   try {
     if (!(await requireLinkedInAccount(client, msg.channel, msg.user, msg.thread_ts))) return;
+    if (!(await ensureRoleChosen(msg, client))) return;
 
     let threadContext: string | undefined;
     if (msg.thread_ts) {
@@ -947,11 +1234,12 @@ async function handleTrigger(msg: any, client: any) {
       createdAt: Date.now(),
     });
 
+    const role = await getUserRole(msg.user);
     await client.chat.postMessage({
       channel: msg.channel,
       thread_ts: threadTs,
-      text: "How should this post be written?",
-      blocks: styleBlocks(pendingId),
+      text: stylePromptText(role),
+      blocks: styleBlocks(pendingId, postTypesFor(role), role),
     });
   } catch (err: any) {
     console.error(err);
@@ -959,9 +1247,9 @@ async function handleTrigger(msg: any, client: any) {
   }
 }
 
-app.action(/^style_(thought-leadership|industry-insight|case-study|announcement)$/, async ({ ack, action, body, client }) => {
+app.action(/^style_.+$/, async ({ ack, action, body, client }) => {
   await ack();
-  const contentStyle = (action as any).action_id.replace("style_", "") as ContentStyle;
+  const contentStyle = (action as any).action_id.replace(/^style_/, "") as ContentStyle;
   const payload = body as any;
   const pendingId = payload.actions[0].value as string;
   const channel = payload.channel.id as string;
@@ -1014,7 +1302,8 @@ async function previewPosterInSlack(client: any, poster: PostImage, channel: str
 async function designPosterForDraft(client: any, requestedBy: string, postText: string, topic: string, channel: string, threadTs: string): Promise<DraftImage> {
   const account = await getLinkedInAccount(requestedBy);
   if (!account) throw new Error(`<@${requestedBy}> needs to connect LinkedIn first (say "${config.connectTriggerPhrase}"), then try the poster again`);
-  const poster = await generatePostImage(postText, topic);
+  const role = await getUserRole(requestedBy);
+  const poster = await generatePostImage(postText, topic, role);
   const urn = await uploadImage(account, poster.bytes, poster.mimeType);
   await previewPosterInSlack(client, poster, channel, threadTs);
   return { urn, altText: poster.altText, headline: poster.headline };
@@ -1029,13 +1318,16 @@ export async function createDraftAndPostConfirmation(
   params: { topic: string; contentStyle: ContentStyle; threadContext?: string; channel: string; threadTs: string; requestedBy: string }
 ): Promise<void> {
   const { topic, contentStyle, threadContext, channel, threadTs, requestedBy } = params;
-  const { postText, sources } = await generatePostText(topic, contentStyle, threadContext);
+  // Looked up at generation time (not when a calendar was approved), so a role change applies to
+  // calendar posts that haven't been written yet.
+  const role = await getUserRole(requestedBy);
+  const { postText, sources } = await generatePostText(topic, contentStyle, { threadContext, role });
 
   const draftId = randomUUID();
   const draftMessage = await client.chat.postMessage({
     channel,
     thread_ts: threadTs,
-    text: `*Draft LinkedIn post for <@${requestedBy}>:*\n\n${postText}${formatSourcesBlock(sources)}`,
+    text: `${draftHeader(requestedBy, role)}\n\n${postText}${formatSourcesBlock(sources)}`,
   });
 
   // A poster failing to generate must not cost the finished post text, so the failure is
@@ -1083,7 +1375,7 @@ async function handleStyleSelected(contentStyle: ContentStyle, pendingId: string
 
   if (!(await ensureOwner(client, channel, actor, pending.requestedBy, pending.threadTs))) return;
 
-  const styleLabel = CONTENT_STYLES.find((s) => s.style === contentStyle)?.label ?? contentStyle;
+  const styleLabel = postTypeLabel(contentStyle, await getUserRole(pending.requestedBy));
   await client.chat.update({ channel, ts: messageTs, text: `Drafting a ${styleLabel} post… :writing_hand:`, blocks: [] });
 
   try {
@@ -1188,7 +1480,60 @@ async function handleRegenerateImage(draftId: string, channel: string, messageTs
     channel,
     ts: messageTs,
     text: confirmPromptText(!!image, imageError),
-    blocks: confirmBlocks(draftId, !!image, imageError),
+    blocks: confirmBlocks(draftId, !!image, imageError, draft.hasCta),
+  });
+}
+
+app.action("add_cta", async ({ ack, body, client }) => {
+  await ack();
+  const payload = body as any;
+  const draftId = payload.actions[0].value as string;
+  const channel = payload.channel.id as string;
+  const messageTs = payload.message.ts as string;
+  const actor = payload.user.id as string;
+
+  waitUntil(handleAddCta(draftId, channel, messageTs, actor, client));
+});
+
+// Closes the draft with a call to action and the Calendly link, editing the draft message in
+// place. The poster is left alone: its headline is about the post's idea, not the CTA.
+async function handleAddCta(draftId: string, channel: string, messageTs: string, actor: string, client: any) {
+  const draft = await getDraft(draftId);
+  if (!draft) {
+    await client.chat.update({ channel, ts: messageTs, text: "This draft expired — ask me to create a post again.", blocks: [] });
+    return;
+  }
+
+  if (!(await ensureOwner(client, channel, actor, draft.requestedBy, draft.threadTs))) return;
+
+  await client.chat.update({ channel, ts: messageTs, text: "Adding a call to action… :calendar:", blocks: [] });
+
+  let hasCta = !!draft.hasCta;
+  let notice: string | undefined;
+  try {
+    const role = await getUserRole(draft.requestedBy);
+    const postText = await addCallToAction(draft.text, role);
+    await updateDraftText(draftId, postText, draft.sources, true);
+    await client.chat.update({ channel, ts: draft.messageTs, text: `${draftHeader(draft.requestedBy, role)}
+
+${postText}${formatSourcesBlock(draft.sources)}` });
+    hasCta = true;
+  } catch (err: any) {
+    console.error("Adding CTA failed:", err);
+    notice = `⚠️ Couldn't add the call to action: ${err.message}`;
+  }
+
+  const prompt = confirmPromptText(!!draft.image);
+  await client.chat.update({
+    channel,
+    ts: messageTs,
+    text: notice ? `${notice}
+
+${prompt}` : prompt,
+    blocks: [
+      ...(notice ? [{ type: "section" as const, text: { type: "mrkdwn" as const, text: notice } }] : []),
+      ...confirmBlocks(draftId, !!draft.image, undefined, hasCta),
+    ],
   });
 }
 
@@ -1216,13 +1561,15 @@ async function handleReject(draftId: string, channel: string, messageTs: string,
     channel,
     ts: messageTs,
     text: "What would you like to change?",
-    blocks: regenerateBlocks(draftId),
+    blocks: regenerateBlocks(draftId, refinementsFor(await getUserRole(draft.requestedBy))),
   });
 }
 
-app.action(/^regenerate_(concise|formal|data-driven|different-angle)$/, async ({ ack, action, body, client }) => {
+// refine_<id> for the role-specific buttons; the old regenerate_<id> ids are still matched so
+// buttons already sitting in Slack from before keep working.
+app.action(/^(refine_.+|regenerate_(concise|formal|data-driven|different-angle))$/, async ({ ack, action, body, client }) => {
   await ack();
-  const style = (action as any).action_id.replace("regenerate_", "") as RefinementStyle;
+  const style = (action as any).action_id.replace(/^(refine|regenerate)_/, "") as string;
   const payload = body as any;
   const draftId = payload.actions[0].value as string;
   const channel = payload.channel.id as string;
@@ -1232,7 +1579,7 @@ app.action(/^regenerate_(concise|formal|data-driven|different-angle)$/, async ({
   waitUntil(handleRegenerate(style, draftId, channel, messageTs, actor, client));
 });
 
-async function handleRegenerate(style: RefinementStyle, draftId: string, channel: string, messageTs: string, actor: string, client: any) {
+async function handleRegenerate(style: string, draftId: string, channel: string, messageTs: string, actor: string, client: any) {
   const draft = await getDraft(draftId);
   if (!draft) {
     await client.chat.update({ channel, ts: messageTs, text: "This draft expired — ask me to create a post again.", blocks: [] });
@@ -1244,10 +1591,29 @@ async function handleRegenerate(style: RefinementStyle, draftId: string, channel
   await client.chat.update({ channel, ts: messageTs, text: "Regenerating… :writing_hand:", blocks: [] });
 
   try {
-    const { postText, sources } = await generatePostText(draft.topic, draft.contentStyle, draft.threadContext, { style, previousText: draft.text });
-    await updateDraftText(draftId, postText, sources);
+    const role = await getUserRole(draft.requestedBy);
+    const option = resolveRefinement(style, role);
+    if (!option) throw new Error("that rewrite option no longer exists. Press Reject again for the current ones");
+    const generated = await generatePostText(draft.topic, draft.contentStyle, {
+      threadContext: draft.threadContext,
+      refinement: { instruction: option.instruction, previousText: joinCallToAction({ ...splitCallToAction(draft.text), cta: undefined }) },
+      role,
+    });
+    const sources = generated.sources;
+    let postText = generated.postText;
+    // A CTA the user already chose carries over to the rewrite, written fresh for the new text.
+    let hasCta = false;
+    if (draft.hasCta && config.calendlyUrl) {
+      try {
+        postText = await addCallToAction(postText, role);
+        hasCta = true;
+      } catch (err) {
+        console.error("Re-adding CTA failed:", err);
+      }
+    }
+    await updateDraftText(draftId, postText, sources, hasCta);
 
-    await client.chat.update({ channel, ts: draft.messageTs, text: `*Draft LinkedIn post for <@${draft.requestedBy}>:*\n\n${postText}${formatSourcesBlock(sources)}` });
+    await client.chat.update({ channel, ts: draft.messageTs, text: `${draftHeader(draft.requestedBy, role)}\n\n${postText}${formatSourcesBlock(sources)}` });
 
     // The existing poster's headline was written for the draft that just got rewritten, so
     // it's redesigned alongside the text instead of being left to contradict it.
@@ -1266,7 +1632,7 @@ async function handleRegenerate(style: RefinementStyle, draftId: string, channel
       await updateDraftImage(draftId, image);
     }
 
-    await client.chat.update({ channel, ts: messageTs, text: confirmPromptText(!!image, imageError), blocks: confirmBlocks(draftId, !!image, imageError) });
+    await client.chat.update({ channel, ts: messageTs, text: confirmPromptText(!!image, imageError), blocks: confirmBlocks(draftId, !!image, imageError, hasCta) });
   } catch (err: any) {
     console.error(err);
     await client.chat.update({ channel, ts: messageTs, text: `❌ Failed to regenerate: ${err.message}`, blocks: [] });

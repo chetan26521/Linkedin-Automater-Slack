@@ -1,7 +1,8 @@
 import { Client } from "@upstash/qstash";
 import { config } from "./config.js";
-import { generateFromPrompt, parseJsonFromModel, CONTENT_STYLES, type ContentStyle } from "./postWriter.js";
+import { generateFromPrompt, parseJsonFromModel, type ContentStyle } from "./postWriter.js";
 import type { CalendarPillar } from "./store.js";
+import { resolvePostType, GENERIC_POST_TYPES, type RoleProfile } from "./roles.js";
 
 export interface ContentPillar {
   pillar: string;
@@ -21,14 +22,15 @@ export const CALENDAR_DURATIONS: { duration: CalendarDuration; label: string; da
  * (see scheduledDatesInWindow), not chosen independently by the model, so every scheduled
  * slot gets a genuinely distinct post and the calendar comes out evenly filled.
  */
-export async function generateContentPillars(topic: string, contentStyle: ContentStyle, postCount: number): Promise<ContentPillar[]> {
-  const styleInstruction = CONTENT_STYLES.find((s) => s.style === contentStyle)?.instruction;
+export async function generateContentPillars(topic: string, contentStyle: ContentStyle, postCount: number, role?: RoleProfile): Promise<ContentPillar[]> {
+  const styleInstruction = (resolvePostType(contentStyle, role) ?? GENERIC_POST_TYPES[0]).instruction;
 
   const prompt = `You are a LinkedIn content strategist planning a content calendar.
 
 Topic: "${topic}"
 Content style for every post: ${styleInstruction}
-
+${role ? `Author's role: ${role.label}. They write for ${role.audience}. Choose pillars and angles that ${role.person}
+is best placed to write about (${role.angle}), not ones that belong to a different job.\n` : ""}
 You need to plan EXACTLY ${postCount} posts for this calendar. First identify the natural core
 content pillars (distinct, non-overlapping angles) for this topic — typically 3 to 6, whatever
 is genuinely natural for it. Then produce exactly ${postCount} posts total, each assigned to one

@@ -23,6 +23,7 @@ export interface Draft {
   text: string;
   sources: { url: string; title: string }[]; // web search citations used to write this draft, if any
   image?: DraftImage; // absent when poster generation is off, or failed and wasn't retried
+  hasCta?: boolean; // text ends with the Calendly call to action, so a regenerate re-adds it
   topic: string;
   threadContext?: string;
   contentStyle: ContentStyle;
@@ -44,10 +45,10 @@ export async function getDraft(id: string): Promise<Draft | undefined> {
   return draft ?? undefined;
 }
 
-export async function updateDraftText(id: string, text: string, sources: { url: string; title: string }[]): Promise<void> {
+export async function updateDraftText(id: string, text: string, sources: { url: string; title: string }[], hasCta?: boolean): Promise<void> {
   const draft = await getDraft(id);
   if (!draft) return;
-  await saveDraft({ ...draft, text, sources });
+  await saveDraft({ ...draft, text, sources, ...(hasCta !== undefined ? { hasCta } : {}) });
 }
 
 export async function updateDraftImage(id: string, image: DraftImage | undefined): Promise<void> {

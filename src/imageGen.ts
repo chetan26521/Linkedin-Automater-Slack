@@ -1,5 +1,6 @@
 import { config } from "./config.js";
 import { generateFromPrompt, parseJsonFromModel } from "./postWriter.js";
+import type { RoleProfile } from "./roles.js";
 
 const OPENAI_IMAGES_URL = "https://api.openai.com/v1/images/generations";
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
@@ -54,6 +55,8 @@ type Palette = keyof typeof PALETTES;
  * makes it come out with one clear, correctly spelled message.
  */
 interface ArtBrief {
+  /** The role's art-direction line (see PosterStyle in roles.ts), applied to every attempt. */
+  roleNote?: string;
   /** The one idea a viewer should grasp within two seconds — everything else on the poster serves it. */
   coreIdea: string;
   format: PosterFormat;
@@ -82,7 +85,20 @@ export function assertImageGenConfigured(): void {
   }
 }
 
-async function buildArtBrief(postText: string, topic: string): Promise<ArtBrief> {
+// A role's poster leaning (roles.ts): preferred formats and palette are a strong default, not a
+// cage, since a post with no number still can't be a "stat" poster.
+function roleArtDirection(role: RoleProfile | undefined): string {
+  const style = role?.poster;
+  if (!style) return "";
+  const formats = style.formats.filter((f) => f in POSTER_FORMATS);
+  const palette = style.palette in PALETTES ? style.palette : undefined;
+  return `
+The author is ${role.person} (${role.label}), and their posters should have a consistent look:
+- ${style.note}
+${formats.length ? `- Prefer these formats, in this order: ${formats.map((f) => `"${f}"`).join(", ")}. Use another format only when the post clearly can't support any of them.\n` : ""}${palette && !config.posterBrandColors ? `- Use the "${palette}" palette unless it clearly clashes with the topic.\n` : ""}`;
+}
+
+async function buildArtBrief(postText: string, topic: string, role?: RoleProfile): Promise<ArtBrief> {
   const prompt = `You are the art director for a LinkedIn post that will be read by senior industry professionals. Design the single poster graphic that goes with it. Its job is to stop someone scrolling and make the post's main point instantly clear, even at thumbnail size on a phone.
 
 The post:
@@ -103,7 +119,7 @@ Only pick a format the post genuinely supports: "stat" needs a striking number i
 
 Pick the palette that fits the topic's mood:
 ${Object.entries(PALETTES).map(([key, description]) => `- "${key}": ${description}`).join("\n")}
-
+${roleArtDirection(role)}
 Produce these fields:
 - "coreIdea": the one idea, in a single plain sentence.
 - "format": one of the format keys above.
@@ -134,6 +150,7 @@ Output format — read carefully:
   }
 
   return {
+    roleNote: role?.poster?.note,
     // Optional for the same reason as altText below: the headline already carries the idea.
     coreIdea: typeof brief.coreIdea === "string" && brief.coreIdea.trim() ? brief.coreIdea.trim() : brief.headline.trim(),
     // Unknown values fall back to the safest format and palette rather than failing the poster.
@@ -172,7 +189,7 @@ FORMAT: ${POSTER_FORMATS[brief.format]}
 TEXT. Render exactly these words, spelled exactly as written, and no other words anywhere in the image:
 HEADLINE: "${brief.headline}"${brief.subhead ? `\nSUBHEAD: "${brief.subhead}"` : ""}${brief.labels.length ? `\nLABELS: ${brief.labels.map((l) => `"${l}"`).join(", ")}` : ""}
 
-ART DIRECTION: ${brief.visual}
+ART DIRECTION: ${brief.visual}${brief.roleNote ? `\nOVERALL STYLE: ${brief.roleNote}` : ""}
 
 COLOUR: ${palette}
 
@@ -396,9 +413,9 @@ const MAX_POSTER_ATTEMPTS = 2;
  * Generates a poster graphic for a finished post: an art brief, then the image, then a visual
  * quality review with one redo that names the exact problems the reviewer found.
  */
-export async function generatePostImage(postText: string, topic: string): Promise<PostImage> {
+export async function generatePostImage(postText: string, topic: string, role?: RoleProfile): Promise<PostImage> {
   assertImageGenConfigured();
-  const brief = await buildArtBrief(postText, topic);
+  const brief = await buildArtBrief(postText, topic, role);
 
   let image = await generateImage(composeImagePrompt(brief));
   for (let attempt = 1; attempt < MAX_POSTER_ATTEMPTS; attempt++) {
