@@ -590,6 +590,25 @@ async function replaceEphemeral(responseUrl: string | undefined, text: string): 
   }
 }
 
+const ROLE_CONFIRMATION_SECONDS = 10;
+
+// Removes a role confirmation once it has been on screen for ROLE_CONFIRMATION_SECONDS, so it
+// doesn't clutter the channel. Error messages are left up.
+async function deleteEphemeralAfterDelay(responseUrl: string | undefined, shownAt: number): Promise<void> {
+  if (!responseUrl) return;
+  const remaining = ROLE_CONFIRMATION_SECONDS * 1000 - (Date.now() - shownAt);
+  if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining));
+  try {
+    await fetch(responseUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ delete_original: true }),
+    });
+  } catch (err) {
+    console.error("Couldn't remove the role confirmation:", err);
+  }
+}
+
 // Replays the message the role question interrupted, if it's still waiting and belongs to them.
 async function resumeAfterRole(client: any, user: string, resumeId: string | undefined): Promise<void> {
   if (!resumeId) return;
@@ -633,8 +652,9 @@ async function applyRoleChoice(client: any, user: string, roleId: RoleId, custom
       ctx.responseUrl,
       `✅ Role set to *${role.label}*. Your posts will take that angle and sound like it.\nYour post types: ${types}${note}\nSay "${config.roleTriggerPhrase}" to change your role any time.`
     );
+    const shownAt = Date.now();
     await refreshStyleMessage(client, user, role, ctx.styleMessage);
-    await resumeAfterRole(client, user, ctx.resumeId);
+    await Promise.all([resumeAfterRole(client, user, ctx.resumeId), deleteEphemeralAfterDelay(ctx.responseUrl, shownAt)]);
   } catch (err: any) {
     console.error("Saving role failed:", err);
     await replaceEphemeral(ctx.responseUrl, `Couldn't save your role: ${err.message}. Say "${config.roleTriggerPhrase}" to try again.`);
@@ -746,7 +766,8 @@ app.action("skip_role", async ({ ack, body, client }) => {
     (async () => {
       await markRoleSkipped(user);
       await replaceEphemeral(payload.response_url, `Skipped. I'll write without a role for now. Say "${config.roleTriggerPhrase}" any time to set one.`);
-      await resumeAfterRole(client, user, resumeId);
+      const shownAt = Date.now();
+      await Promise.all([resumeAfterRole(client, user, resumeId), deleteEphemeralAfterDelay(payload.response_url, shownAt)]);
     })().catch((err) => console.error("Skipping role failed:", err))
   );
 });
